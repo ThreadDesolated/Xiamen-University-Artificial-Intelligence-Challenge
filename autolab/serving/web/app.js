@@ -1,6 +1,6 @@
 const $=id=>document.getElementById(id);
 
-const NODE_NAMES={load_data:'加载数据',profile:'数据画像',goal:'解析实验目标',recipe_hit:'配方检索',plan:'生成实验方案',plan_fallback:'使用保底方案',plan_invalid:'方案校验',execute:'执行与评估',attribute:'失败原因分析',attribute_fallback:'归因回退规则',replan:'调整方案',export:'生成实验报告',error:'实验出错',done:'实验结束'};
+const NODE_NAMES={load_data:'加载数据',profile:'数据画像',goal:'解析实验目标',recipe_hit:'配方检索',plan:'生成实验方案',plan_fallback:'使用保底方案',plan_invalid:'方案校验',execute:'执行与评估',attribute:'失败原因分析',attribute_fallback:'归因回退规则',replan:'调整方案',plan_stalled:'防震荡检查',export:'生成实验报告',error:'实验出错',done:'实验结束'};
 const CAUSES={missing_values_poor_imputation:'缺失值填充不足',class_imbalance:'类别不均衡',metric_weight_mismatch:'权重与指标方向不匹配',feature_scale:'特征未标准化',overfit:'过拟合',underfit:'欠拟合',budget_exceeded:'超出时间预算',execution_failed:'执行失败',unknown_shortfall:'指标未达标'};
 const SOURCE_NAMES={template:'模板规划',attribution:'归因重规划',recipe:'复用同任务配方',transfer:'跨任务配方迁移',reproduce:'按方案复现',llm:'大模型规划'};
 const MODEL_NAMES={nearest_centroid:'最近质心',logistic_gd:'逻辑回归',linear_gd:'线性回归',random_forest:'随机森林',random_forest_regressor:'随机森林回归'};
@@ -182,7 +182,7 @@ function updateLinks(){
 function renderTimeline(){
   const tl=$('timeline');
   tl.replaceChildren();
-  if(!events.length){tl.append(el('p','muted','正在等待实验事件…'));return}
+  if(!events.length){tl.append(el('p','muted','正在等待实验事件…'));updateRunEnd();return}
   for(const e of events){
     const o=e.output||{};
     const row=el('article','event');
@@ -220,6 +220,10 @@ function renderTimeline(){
       const parts=(o.causes||[]).map(c=>(CAUSES[c.cause]||c.cause)+'：'+c.evidence).join('；');
       text=(src?src+'：':'')+(o.summary?o.summary+'；':'')+parts;
     }
+    if(e.node==='plan_stalled'){
+      const action=o.action==='stop'?'已提前停止，不再空转':'已换一个没试过的参数方向继续';
+      text='防震荡：'+(o.reason||'检测到重复/振荡')+'；'+action;
+    }
     if(e.node==='error')text=o.error||'实验发生错误';
     if(e.node==='done'){
       text=o.passed?'实验完成，目标已达成':o.status==='error'?'实验出错，请查看详情':'实验完成，尚未达标';
@@ -239,6 +243,50 @@ function renderTimeline(){
     tl.append(row);
   }
   updateLinks();
+  updateRunEnd();
+  if(followLatest)scrollLatest();
+}
+
+// 轨迹底部的收尾状态条：跟着视口停靠，实验跑到哪一步、有没有达标、为什么提前停止都看得到。
+function updateRunEnd(){
+  const box=$('runend');
+  if(!box)return;
+  if(!events.length){box.hidden=true;box.replaceChildren();return}
+  const done=[...events].reverse().find(e=>e.node==='done');
+  const lastExec=[...events].reverse().find(e=>e.node==='execute');
+  const o=lastExec?(lastExec.output||{}):{};
+  const metric=String(o.metric||metricName||'').toUpperCase();
+  const lower=LOWER_METRICS.includes(metric.toLowerCase());
+  const bound=(target.threshold==null||!metric)?'':'（阈值 '+(lower?'≤ ':'≥ ')+target.threshold+'）';
+  const snippet=(metric&&o.mean!=null)?(metric+' '+num(o.mean)+bound):'';
+  box.hidden=false;
+  box.className='runend';
+  if(done){
+    const d=done.output||{};
+    const failed=d.status==='error';
+    box.classList.add(failed?'error':(d.passed?'ok':'bad'));
+    const title=failed?'实验出错':(d.passed?'实验已结束 · 目标已达成':'实验已结束 · 尚未达标');
+    const parts=[snippet,'共 '+(d.rounds==null?'—':d.rounds)+' 轮'];
+    if(d.stop_reason)parts.push('提前停止：'+d.stop_reason);
+    box.replaceChildren(el('span','dot'),el('strong',null,title),el('span',null,parts.filter(Boolean).join(' · ')));
+  }else{
+    box.classList.add('live');
+    box.replaceChildren(el('span','dot'),el('strong',null,'实验运行中'),el('span',null,'已收到 '+events.length+' 个事件，指标与轨迹实时更新'));
+  }
+}
+
+function scrollLatest(){
+  const tl=$('timeline');
+  if(tl)tl.scrollTop=tl.scrollHeight;
+}
+
+// 用户主动往上翻看历史步骤时暂停跟随，回到底部附近再恢复自动滚动。
+let followLatest=true;
+const timelineBox=$('timeline');
+if(timelineBox){
+  timelineBox.addEventListener('scroll',()=>{
+    followLatest=(timelineBox.scrollHeight-timelineBox.scrollTop-timelineBox.clientHeight)<80;
+  },{passive:true});
 }
 
 function renderAll(){
@@ -284,12 +332,15 @@ function finishRun(reason){
     const o=done.output||{};
     $('runstatus').textContent=o.passed?'实验完成，目标已达成':(o.status==='error'?'实验出错，请查看轨迹':'实验完成，尚未达标');
   }
+  updateRunEnd();
+  if(followLatest)scrollLatest();
   history();loadStats();
 }
 
 function watchLive(id,taskId){
   closeStream();
   active=id;
+  followLatest=true;
   const token=++generation;
   events=[];lastSeq=0;openSeqs.clear();
   $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
@@ -362,6 +413,7 @@ function watchHistory(id){
   if(busy){message('请等待当前实验结束后再查看历史。');return}
   closeStream();
   active=id;generation++;events=[];openSeqs.clear();
+  followLatest=false;
   $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
   $('report').hidden=true;$('model').hidden=true;
   $('runstatus').textContent=id;
@@ -373,9 +425,10 @@ function watchHistory(id){
 }
 
 function resetView(){
-  closeStream();generation++;active=null;events=[];openSeqs.clear();busy=false;
+  closeStream();generation++;active=null;events=[];openSeqs.clear();busy=false;followLatest=true;
   $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
   $('report').hidden=true;$('model').hidden=true;$('runstatus').textContent='';
+  const end=$('runend');if(end){end.hidden=true;end.replaceChildren();end.className='runend'}
   $('timeline').innerHTML='<div class="empty"><div class="rail">○<br>│<br>○<br>│<br>○</div><h3>选择任务，开始一次实验</h3><p>实验轨迹会通过 SSE 实时推送到这里</p></div>';
   $('start').disabled=!tasks.length;
   renderMetrics();

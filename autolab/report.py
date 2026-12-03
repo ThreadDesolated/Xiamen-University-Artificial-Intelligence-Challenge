@@ -106,6 +106,9 @@ def markdown_report(summary: dict) -> str:
             f"- 留出集复验：{holdout.get('metric', metric)} = {_fmt(holdout.get('value'))}"
             f"（{holdout.get('n_samples')} 行，仅用于最终复验，不参与达标判定/选模）"
         )
+    stop_reason = summary.get("stop_reason") or ""
+    if stop_reason:
+        lines.append(f"- 提前停止：{stop_reason}")
     lines.append(f"- 生成时间：{time.strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append("")
 

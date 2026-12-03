@@ -40,6 +40,95 @@ def _better(score, best, higher_is_better: bool):
     return score >= best if higher_is_better else score <= best
 
 
+def _strictly_better(score, best, higher_is_better: bool) -> bool:
+    """严格提升（相等不算）。用于判断「连续多轮没有进步」，避免空转。"""
+    if best is None:
+        return True
+    return score > best + 1e-9 if higher_is_better else score < best - 1e-9
+
+
+# 连续这么多轮指标没有严格提升就提前收手：闭环继续跑只会重复相似的分数。
+_STAGNANT_ROUNDS = 3
+
+
+# 重规划防震荡：同一参数在历史上被反复推高又压低（例如 max_depth 12→10→8→10）
+# 时，再执行一次只会拿到同样的分数，必须换一个方向或提前收手。
+# 每个模型允许的「换方向」参数（都必须在 whitelist 的参数范围内）。
+_ESCAPE_PARAMS = {
+    "random_forest": {
+        "min_samples_leaf": [2, 3, 5],
+        "n_estimators": [400, 500],
+        "max_depth": [6, 12, 16],
+    },
+    "random_forest_regressor": {
+        "min_samples_leaf": [2, 3],
+        "n_estimators": [400, 500],
+        "max_depth": [8, 14],
+    },
+    "logistic_gd": {"l2": [0.01, 0.1], "epochs": [600, 1000], "lr": [0.05, 0.2]},
+    "linear_gd": {"l2": [0.01, 0.1], "epochs": [600, 1000], "lr": [0.02, 0.1]},
+}
+
+
+def _plan_record(plan: ExperimentPlan, round_idx: int) -> dict:
+    """记录一轮实际执行过的方案，供后面的防震荡判断使用。"""
+    model = plan.model or {}
+    return {
+        "round": round_idx,
+        "fingerprint": plan.fingerprint(),
+        "kind": str(model.get("kind", "")),
+        "params": dict(model.get("params") or {}),
+    }
+
+
+def _stall_reason(candidate: ExperimentPlan, executed: list[dict]) -> tuple[str, dict]:
+    """判断候选方案是否在重复/振荡；命中时返回 (人话原因, 证据)，否则空串。"""
+    fingerprint = candidate.fingerprint()
+    for item in executed:
+        if item["fingerprint"] == fingerprint:
+            return (
+                f"与第 {item['round']} 轮完全相同的方案，再跑一次指标不会变化",
+                {"kind": "repeat", "repeat_of_round": item["round"]},
+            )
+    model = candidate.model or {}
+    kind = str(model.get("kind", ""))
+    params = dict(model.get("params") or {})
+    history = [item for item in executed if item["kind"] == kind]
+    for key, value in params.items():
+        seen = [item for item in history if key in item["params"]]
+        if len(seen) < 2:
+            continue
+        trail = [item["params"][key] for item in seen] + [value]
+        if value == seen[-1]["params"][key]:
+            continue  # 这个参数这一轮没动
+        if value in [item["params"][key] for item in seen[:-1]]:
+            rounds = [item["round"] for item in seen]
+            return (
+                f"参数 {key} 在 {' → '.join(str(v) for v in trail)} 之间来回调整"
+                f"（已试轮次 {rounds}），继续只会重复同样的分数",
+                {"kind": "oscillation", "param": key, "trail": trail, "rounds": rounds},
+            )
+    return "", {}
+
+
+def _escape_plan(plan: ExperimentPlan, executed: list[dict], task, whitelist) -> ExperimentPlan | None:
+    """命中震荡时换一个没试过的参数方向，产出一个合法且全新的方案。"""
+    kind = str((plan.model or {}).get("kind", ""))
+    catalog = _ESCAPE_PARAMS.get(kind) or {}
+    tried = {item["fingerprint"] for item in executed}
+    for param, values in catalog.items():
+        for value in values:
+            candidate = plan.copy_with_id("attribution")
+            candidate.model.setdefault("params", {})[param] = value
+            candidate.notes = f"振荡规避：换 {param}={value} 方向"
+            if candidate.fingerprint() in tried:
+                continue
+            if validate_plan(candidate, task, whitelist):
+                continue
+            return candidate
+    return None
+
+
 def run_agent(
     task,
     *,
@@ -87,6 +176,8 @@ def run_agent(
         "recipe_transfer": False,
         "transfer": None,
         "goal": goal or {},
+        "stop_reason": "",
+        "stop_evidence": {},
         "trace_path": str(trace.path),
     }
 
@@ -212,8 +303,11 @@ def run_agent(
         best_metric = None
         best_plan = None
         final_plan = plan
+        executed: list[dict] = []  # 已实际执行过的方案（防震荡对比用）
+        stagnant_rounds = 0  # 连续没有提升的轮数（防空转）
         for round_idx in range(1, rounds_allowed + 1):
             final_plan, info = validate_or_fallback(final_plan, task, profile, whitelist)
+            executed.append(_plan_record(final_plan, round_idx))
             if not info.get("valid", True):
                 trace.emit(
                     "plan_invalid",
@@ -263,11 +357,40 @@ def run_agent(
             summary["rounds_used"] = round_idx
             if holdout:
                 summary["holdout"] = holdout
+            previous_best = best_metric
             if score is not None and _better(score, best_metric, task.higher_is_better):
                 best_metric = score
                 best_plan = final_plan
 
             if passed:
+                break
+
+            # 连续多轮没有严格提升：再跑大概率还是相似分数，提前停止，别空转到轮次上限。
+            improved = score is not None and _strictly_better(score, previous_best, task.higher_is_better)
+            stagnant_rounds = 0 if improved else stagnant_rounds + 1
+            if stagnant_rounds >= _STAGNANT_ROUNDS:
+                best_text = "—" if best_metric is None else f"{best_metric:.4f}"
+                summary["stop_reason"] = (
+                    f"连续 {stagnant_rounds} 轮指标没有提升（最佳 {task.metric}={best_text}，"
+                    f"阈值 {task.threshold}），提前停止空转"
+                )
+                summary["stop_evidence"] = {
+                    "kind": "stagnation",
+                    "best_metric": best_metric,
+                    "stagnant_rounds": stagnant_rounds,
+                }
+                trace.emit(
+                    "plan_stalled",
+                    tool="agent.stagnation_guard",
+                    input={"round": round_idx, "metric": task.metric, "threshold": task.threshold},
+                    output={
+                        "detected": True,
+                        "reason": summary["stop_reason"],
+                        "evidence": summary["stop_evidence"],
+                        "action": "stop",
+                        "rounds_tried": [item["round"] for item in executed],
+                    },
+                )
                 break
 
             # 未达标：归因 → 入库 → 重规划
@@ -331,13 +454,50 @@ def run_agent(
                     },
                 )
             else:
-                final_plan = candidate
-                trace.emit(
-                    "replan",
-                    tool="attributor.replan",
-                    input={"round": round_idx, "causes": [c.cause for c in causes]},
-                    output=final_plan.to_dict(),
-                )
+                # 防震荡：候选方案与历史重复，或同一参数被来回推（如树深 12→10→8→10），
+                # 再执行只会复现同一分数。先尝试换一个没试过的参数方向，没有可换的就提前收手。
+                stalled_reason, evidence = _stall_reason(candidate, executed)
+                if stalled_reason:
+                    escaped = _escape_plan(final_plan, executed, task, whitelist)
+                    if escaped is not None and not validate_plan(escaped, task, whitelist):
+                        trace.emit(
+                            "plan_stalled",
+                            tool="attributor.replan",
+                            input={"round": round_idx, "causes": [c.cause for c in causes]},
+                            output={
+                                "detected": True,
+                                "reason": stalled_reason,
+                                "evidence": evidence,
+                                "action": "diversify",
+                                "plan": escaped.to_dict(),
+                            },
+                        )
+                        candidate = escaped
+                    else:
+                        summary["stop_reason"] = stalled_reason
+                        summary["stop_evidence"] = evidence
+                        trace.emit(
+                            "plan_stalled",
+                            tool="attributor.replan",
+                            input={"round": round_idx, "causes": [c.cause for c in causes]},
+                            output={
+                                "detected": True,
+                                "reason": stalled_reason,
+                                "evidence": evidence,
+                                "action": "stop",
+                                "rounds_tried": [item["round"] for item in executed],
+                            },
+                        )
+                        candidate = None
+                        break
+                if candidate is not None:
+                    final_plan = candidate
+                    trace.emit(
+                        "replan",
+                        tool="attributor.replan",
+                        input={"round": round_idx, "causes": [c.cause for c in causes]},
+                        output=final_plan.to_dict(),
+                    )
 
         # 5) 汇总、落库、配方沉淀 -----------------------------------------
         # 交付"搜索过程中最好的一轮"：达标即 break 时 best_plan 就是最后一轮，
@@ -416,6 +576,7 @@ def run_agent(
                 "passed": summary["passed"],
                 "rounds": summary["rounds_used"],
                 "error": summary["error"],
+                "stop_reason": summary.get("stop_reason", ""),
             },
         )
         trace.close()

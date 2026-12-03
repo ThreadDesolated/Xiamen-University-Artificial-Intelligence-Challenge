@@ -96,3 +96,22 @@ summary{cursor:pointer;color:#718197;font-size:13px}
   .steps li{grid-template-columns:80px minmax(0,1fr);gap:6px 10px}
   .steps .reason{grid-column:1/-1}
 }
+
+/* 轨迹收尾状态条：吸附在视口底部，实验跑到哪一步、是否达标一眼可见 */
+#timeline{max-height:min(58vh,560px);overflow-y:auto;overscroll-behavior:contain;padding-right:6px}
+.runend{position:sticky;bottom:14px;z-index:4;display:flex;align-items:center;gap:10px;
+  margin:14px 0 2px;padding:11px 14px;border:1px solid #d8e1ec;border-radius:8px;
+  background:#fbfdfe;box-shadow:0 4px 16px rgba(16,29,53,.08);font-size:13px;color:#41506a;
+  overflow-wrap:anywhere}
+.runend strong{font-weight:700}
+.runend .dot{flex:none;width:9px;height:9px;border-radius:50%;background:#009da8}
+.runend.live{border-color:#bfe3e6;background:#f2fbfc;color:#0b6b73}
+.runend.live .dot{background:#009da8;animation:pulse 1.2s ease-in-out infinite}
+.runend.ok{border-color:#bfe3cc;background:#f1fbf4;color:#1c7a45}
+.runend.ok .dot{background:#2e9e5b}
+.runend.bad{border-color:#efdcbe;background:#fffaf1;color:#8a5a12}
+.runend.bad .dot{background:#c98a2d}
+.runend.error{border-color:#eec6c4;background:#fdf4f3;color:#b3261e}
+.runend.error .dot{background:#b33c37}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+@media(max-width:900px){.runend{bottom:8px;padding:10px 12px;font-size:12px;flex-wrap:wrap;gap:6px 10px}}

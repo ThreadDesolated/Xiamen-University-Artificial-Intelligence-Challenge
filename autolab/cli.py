@@ -71,6 +71,8 @@ def print_summary(summary: dict) -> None:
     if holdout.get("value") is not None:
         print(f"  留出集复验: {holdout.get('metric')}={holdout.get('value'):.4f}"
               f"（{holdout.get('n_samples')} 行，不参与达标判定）")
+    if summary.get("stop_reason"):
+        print(f"  提前停止: {summary.get('stop_reason')}")
     print(f"  配方命中: {summary.get('recipe_hit')}   trace: {summary.get('trace_path')}")
     transfer = summary.get("transfer") or {}
     if summary.get("recipe_transfer"):
