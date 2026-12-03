@@ -5,7 +5,7 @@
   "data_path": "data/processed/t2_digits.csv",
   "target": "label",
   "metric": "accuracy",
-  "threshold": 0.9,
+  "threshold": 0.92,
   "higher_is_better": true,
   "n_splits": 5,
   "seed": 42,

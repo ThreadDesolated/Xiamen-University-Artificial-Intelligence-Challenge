@@ -3,7 +3,7 @@ const $=id=>document.getElementById(id);
 const NODE_NAMES={load_data:'加载数据',profile:'数据画像',goal:'解析实验目标',recipe_hit:'配方检索',plan:'生成实验方案',plan_fallback:'使用保底方案',plan_invalid:'方案校验',execute:'执行与评估',attribute:'失败原因分析',attribute_fallback:'归因回退规则',replan:'调整方案',export:'生成实验报告',error:'实验出错',done:'实验结束'};
 const CAUSES={missing_values_poor_imputation:'缺失值填充不足',class_imbalance:'类别不均衡',metric_weight_mismatch:'权重与指标方向不匹配',feature_scale:'特征未标准化',overfit:'过拟合',underfit:'欠拟合',budget_exceeded:'超出时间预算',execution_failed:'执行失败',unknown_shortfall:'指标未达标'};
 const SOURCE_NAMES={template:'模板规划',attribution:'归因重规划',recipe:'复用同任务配方',transfer:'跨任务配方迁移',reproduce:'按方案复现',llm:'大模型规划'};
-const MODEL_NAMES={nearest_centroid:'最近质心',logistic_gd:'逻辑回归',linear_gd:'线性回归',random_forest:'随机森林'};
+const MODEL_NAMES={nearest_centroid:'最近质心',logistic_gd:'逻辑回归',linear_gd:'线性回归',random_forest:'随机森林',random_forest_regressor:'随机森林回归'};
 const OP_NAMES={impute_zero:'零填充',impute_mean:'均值填充',impute_median:'中位数填充',drop_missing_rows:'删除缺失行',scale_standard:'标准化',onehot:'独热编码',variance_filter:'低方差过滤',log1p:'log1p 变换'};
 
 let tasks=[],active=null,generation=0,busy=false,selected=new Set();

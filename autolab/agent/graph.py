@@ -340,7 +340,9 @@ def run_agent(
                 )
 
         # 5) 汇总、落库、配方沉淀 -----------------------------------------
-        summary["plan"] = (final_plan if best_plan is None else final_plan).to_dict()
+        # 交付"搜索过程中最好的一轮"：达标即 break 时 best_plan 就是最后一轮，
+        # 未达标且最佳轮不是最后一轮时，报告/复用应拿到最佳方案而非较差的末轮方案。
+        summary["plan"] = (best_plan if best_plan is not None else final_plan).to_dict()
         summary["final_metric"] = summary["rounds"][-1]["score"] if summary["rounds"] else None
         summary["best_metric"] = best_metric
         summary["passed"] = bool(summary["rounds"][-1]["passed"]) if summary["rounds"] else False
@@ -352,7 +354,7 @@ def run_agent(
                 phash,
                 summary["plan"],
                 task.metric,
-                summary["final_metric"] or 0.0,
+                summary["best_metric"] if summary["best_metric"] is not None else (summary["final_metric"] or 0.0),
                 notes=f"{task.task_id} / {summary['planner_source']}",
                 task_id=task.task_id,
                 profile=profile,
@@ -365,7 +367,7 @@ def run_agent(
                 "started_at": started,
                 "status": summary["status"],
                 "rounds": summary["rounds_used"],
-                "best_metric": summary["final_metric"],
+                "best_metric": summary["best_metric"],
                 "plan": summary["plan"],
                 "trace_path": summary["trace_path"],
             }
@@ -398,7 +400,7 @@ def run_agent(
                     "started_at": started,
                     "status": "error",
                     "rounds": summary["rounds_used"],
-                    "best_metric": summary["final_metric"],
+                    "best_metric": summary["best_metric"],
                     "plan": summary["plan"],
                     "trace_path": summary["trace_path"],
                 }

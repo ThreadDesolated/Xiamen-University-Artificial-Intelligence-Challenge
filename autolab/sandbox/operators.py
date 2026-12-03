@@ -13,10 +13,12 @@ import pandas as pd
 
 from ..schemas import ValidationError
 
-try:  # scikit-learn 为可选依赖：缺失时仅 random_forest 不可用，demo 仍可零依赖运行
+try:  # scikit-learn 为可选依赖：缺失时仅 random_forest* 不可用，demo 仍可零依赖运行
     from sklearn.ensemble import RandomForestClassifier
+    from sklearn.ensemble import RandomForestRegressor as _SklearnRandomForestRegressor
 except ImportError:  # pragma: no cover - 只可能出现在最小依赖环境
     RandomForestClassifier = None
+    _SklearnRandomForestRegressor = None
 
 # 由评测协议在切折后处理（需要同时裁剪 X 与 y），Pipeline 中跳过
 SKIP_OPS = {"drop_missing_rows"}
@@ -292,11 +294,48 @@ class RandomForest:
         return self.model_.predict_proba(np.asarray(X, dtype=np.float64))
 
 
+class RandomForestRegressor:
+    """sklearn 随机森林回归器（可选依赖 scikit-learn）。
+
+    用途：回归任务里 numpy 线性回归（linear_gd）只能拟合线性关系，遇到非线性/
+    特征交互时欠拟合；随机森林回归器可显著降低 MAE/RMSE，作为回归侧"升级模型容量"动作。
+    n_jobs 固定为 1（顺序执行），避免在沙箱子进程/受限环境里创建线程池或管道。
+    """
+
+    def __init__(self, params: dict | None = None):
+        p = params or {}
+        self.n_estimators = int(p.get("n_estimators", 300))
+        self.max_depth = int(p.get("max_depth", 8))
+        self.min_samples_leaf = int(p.get("min_samples_leaf", 1))
+        self.model_ = None
+
+    def fit(self, X, y) -> "RandomForestRegressor":
+        if _SklearnRandomForestRegressor is None:
+            raise ValidationError(
+                "random_forest_regressor 模型依赖 scikit-learn，请先执行 pip install -r requirements.txt"
+            )
+        self.model_ = _SklearnRandomForestRegressor(
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            min_samples_leaf=self.min_samples_leaf,
+            random_state=42,
+            n_jobs=1,
+        )
+        self.model_.fit(np.asarray(X, dtype=np.float64), np.asarray(y, dtype=np.float64))
+        return self
+
+    def predict(self, X) -> np.ndarray:
+        if self.model_ is None:
+            raise ValidationError("random_forest_regressor 模型尚未训练")
+        return self.model_.predict(np.asarray(X, dtype=np.float64))
+
+
 MODEL_REGISTRY = {
     "nearest_centroid": NearestCentroid,
     "logistic_gd": LogisticGD,
     "linear_gd": LinearGD,
     "random_forest": RandomForest,
+    "random_forest_regressor": RandomForestRegressor,
 }
 
 

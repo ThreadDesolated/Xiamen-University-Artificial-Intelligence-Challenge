@@ -70,13 +70,17 @@ def markdown_report(summary: dict) -> str:
     task = summary.get("task", {}) or {}
     metric = summary.get("metric_name", "metric")
     gained = "达标" if summary.get("passed") else "未达标"
+    # 结论展示交付方案（最佳轮）对应的指标；缺 best_metric 时回退末轮 final_metric
+    headline_metric = summary.get("best_metric")
+    if headline_metric is None:
+        headline_metric = summary.get("final_metric")
     lines: list[str] = []
     lines.append(f"# AutoLab 实验报告：{summary.get('task_name') or summary.get('task_id', '')}")
     lines.append("")
     lines.append(f"- 运行 ID：`{summary.get('run_id')}`")
     lines.append(f"- 任务类型：{summary.get('task_type')}")
     lines.append(
-        f"- 结论：**{gained}**（{metric} = {_fmt(summary.get('final_metric'))}，"
+        f"- 结论：**{gained}**（{metric} = {_fmt(headline_metric)}，"
         f"阈值 {summary.get('threshold')}，{'越高越好' if summary.get('higher_is_better') else '越低越好'}）"
     )
     lines.append(

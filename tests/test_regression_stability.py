@@ -100,7 +100,7 @@ class LinearGdStabilityTest(unittest.TestCase):
 
 
 class RegressionReplanTest(unittest.TestCase):
-    def test_regression_shortfall_does_not_suggest_tree_model(self) -> None:
+    def test_regression_underfit_escalates_to_forest_regressor_and_stays_valid(self) -> None:
         task = config.load_task_config("t3_timeseries")
         from autolab.schemas import TaskSpec
 
@@ -127,14 +127,45 @@ class RegressionReplanTest(unittest.TestCase):
         causes = attribute(profile, plan, Result(), task)
         self.assertTrue(causes)
         new_plan = replan(plan, causes, task)
-        self.assertEqual(new_plan.model["kind"], "linear_gd")
-        self.assertNotIn(
-            "random_forest",
-            json.dumps([cause.fix for cause in causes], ensure_ascii=False),
-        )
+
+        from autolab.agent.attributor import _sklearn_available
         from autolab.sandbox.validate import validate_plan
 
+        # 有 scikit-learn：回归欠拟合升级到随机森林回归器；无则退回强化线性回归。
+        # 无论哪条路径，产出的方案都必须通过白名单校验（绝不生成非法方案）。
+        if _sklearn_available():
+            self.assertEqual(new_plan.model["kind"], "random_forest_regressor")
+        else:
+            self.assertEqual(new_plan.model["kind"], "linear_gd")
         self.assertEqual(validate_plan(new_plan, task), [])
+
+    def test_forest_regressor_plan_is_valid_for_regression(self) -> None:
+        from autolab.sandbox.validate import validate_plan
+        from autolab.schemas import ExperimentPlan, TaskSpec
+
+        task = TaskSpec.from_dict(config.load_task_config("t3_timeseries")).validate()
+        plan = ExperimentPlan(
+            ops=[{"op": "scale_standard", "params": {}}],
+            model={
+                "kind": "random_forest_regressor",
+                "params": {"n_estimators": 200, "max_depth": 10, "min_samples_leaf": 2},
+            },
+            eval={"n_splits": 5, "seed": 42},
+        )
+        self.assertEqual(validate_plan(plan, task), [])
+
+    def test_forest_regressor_rejected_for_classification(self) -> None:
+        from autolab.sandbox.validate import validate_plan
+        from autolab.schemas import ExperimentPlan, TaskSpec
+
+        task = TaskSpec.from_dict(config.load_task_config("t1_adult")).validate()
+        plan = ExperimentPlan(
+            ops=[],
+            model={"kind": "random_forest_regressor", "params": {}},
+            eval={"n_splits": 5, "seed": 42},
+        )
+        errors = validate_plan(plan, task)
+        self.assertTrue(any("不支持任务类型" in e for e in errors))
 
 
 class TaskDirectionTest(unittest.TestCase):

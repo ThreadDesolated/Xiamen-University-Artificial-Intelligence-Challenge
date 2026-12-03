@@ -126,6 +126,7 @@ _CAPACITY_RANK = {
     "logistic_gd": 1,
     "linear_gd": 1,
     "random_forest": 2,
+    "random_forest_regressor": 2,
 }
 _LINEAR_KINDS = ("logistic_gd", "linear_gd")
 _STRONG_LINEAR_MODEL = {
@@ -135,6 +136,10 @@ _STRONG_LINEAR_MODEL = {
 _TREE_MODEL = {
     "kind": "random_forest",
     "params": {"n_estimators": 300, "max_depth": 8, "min_samples_leaf": 1},
+}
+_TREE_REGRESSOR_MODEL = {
+    "kind": "random_forest_regressor",
+    "params": {"n_estimators": 300, "max_depth": 12, "min_samples_leaf": 1},
 }
 
 
@@ -162,14 +167,25 @@ def _capacity_fix(
 ) -> dict:
     """欠拟合 / 未知缺口时升级模型容量。
 
-    - 回归任务只有 linear_gd 在白名单里，不能升级到分类树模型；
-      改为加标准化 + 增加训练轮数，避免产出必然非法的方案；
-    - 线性模型（含最近质心）→ sklearn 随机森林（scikit-learn 可用时）；
+    - 回归任务：linear_gd 欠拟合时升级到随机森林回归器（scikit-learn 可用时），
+      已是随机森林回归器则加深/加树；无 scikit-learn 时退回加标准化 + 增加训练轮数；
+    - 分类线性模型（含最近质心）→ sklearn 随机森林（scikit-learn 可用时）；
     - 已是随机森林 → 加深 / 加树；
     - 最小依赖环境（无 scikit-learn）→ 退回强化线性模型，保持零依赖 demo 可跑；
     - accuracy 这类指标不默认加 balanced，只有 f1_macro 才沿用/启用类权重。
     """
     if task_type == "regression":
+        if model_kind == "random_forest_regressor":
+            depth = int(model_params.get("max_depth", 12) or 12)
+            n_estimators = int(model_params.get("n_estimators", 300) or 300)
+            return {
+                "set_model_params": {
+                    "max_depth": min(20, depth + 2),
+                    "n_estimators": min(500, max(300, n_estimators + 100)),
+                }
+            }
+        if _sklearn_available():
+            return {"set_model": copy.deepcopy(_TREE_REGRESSOR_MODEL)}
         epochs = int(model_params.get("epochs", 300) or 300)
         return {
             "set_model_params": {"epochs": min(2000, max(300, epochs) + 300)},
@@ -196,7 +212,7 @@ def _regularize_fix(model_kind: str, model_params: dict, metric: str = "") -> di
     """过拟合时按模型类型收缩容量（参数必须在白名单范围内）。"""
     if model_kind in _LINEAR_KINDS:
         return {"set_model_params": {"l2": 0.01, "epochs": 200}}
-    if model_kind == "random_forest":
+    if model_kind in ("random_forest", "random_forest_regressor"):
         depth = int(model_params.get("max_depth", 8) or 8)
         return {"set_model_params": {"max_depth": max(2, depth - 2)}}
     return {"set_model": _strong_linear(metric)}
@@ -207,7 +223,7 @@ def _timeout_fix(model_kind: str, model_params: dict) -> dict:
     fix: dict = {"reduce_splits": True}
     if model_kind in _LINEAR_KINDS:
         fix["set_model_params"] = {"epochs": 150}
-    elif model_kind == "random_forest":
+    elif model_kind in ("random_forest", "random_forest_regressor"):
         n_estimators = int(model_params.get("n_estimators", 300) or 300)
         fix["set_model_params"] = {"n_estimators": max(50, n_estimators // 2)}
     return fix
