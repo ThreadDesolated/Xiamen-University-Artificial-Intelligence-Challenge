@@ -9,6 +9,7 @@ const OP_NAMES={impute_zero:'零填充',impute_mean:'均值填充',impute_median
 let tasks=[],active=null,generation=0,busy=false,selected=new Set();
 let events=[],stream=null,lastSeq=0,previewTimer=null,previewToken=0,previewData=null,openSeqs=new Set();
 let target={threshold:null,higher:true},metricName='';
+let taskHoldoutRatio=0,runHoldout=null;
 const LOWER_METRICS=['mae','rmse'];
 
 async function api(path,options){
@@ -153,17 +154,29 @@ function drawChart(points){
   $('chartnote').textContent=(threshold==null?'':'目标 '+(metricName||'指标').toUpperCase()+' '+(target.higher?'≥ ':'≤ ')+threshold+' · ')+'共 '+pts.length+' 轮';
 }
 
+// 留出集取值顺序：最后一轮有值的 execute → 运行汇总里的 holdout → 说明状态。
+// 多轮实验的最后一轮可能超时/报错而没有 holdout，此时仍展示最近一次有效复验值。
+function holdoutText(pts){
+  const hit=[...(pts||[])].reverse().find(p=>p.holdout!=null);
+  if(hit)return num(hit.holdout);
+  if(runHoldout!=null)return num(runHoldout);
+  if(taskHoldoutRatio>0)return '待评估';
+  return '未启用';
+}
 function renderMetrics(){
   const pts=roundPoints();
   if(pts.length){
     const last=pts[pts.length-1];
     $('score').textContent=num(last.mean);
     $('round').textContent=String(pts.length);
-    $('holdout').textContent=last.holdout==null?'—':num(last.holdout);
   }else{
-    $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
+    $('score').textContent='—';$('round').textContent='—';
     $('chartnote').textContent=target.threshold==null?'':'目标 '+(metricName||'指标').toUpperCase()+' '+(target.higher?'≥ ':'≤ ')+target.threshold;
   }
+  $('holdout').textContent=holdoutText(pts);
+  $('holdout').title=taskHoldoutRatio>0
+    ?'留出集在交叉验证前切出，只在最终方案上复验一次，不参与达标判定/选模'
+    :'当前任务未启用留出集（holdout_ratio=0），可在 configs/tasks 里设置后重启使用';
   drawChart(pts);
 }
 
@@ -304,6 +317,7 @@ async function previewPlan(){
     if(token!==previewToken)return;
     previewData=data;
     metricName=data.task.metric||metricName;
+    taskHoldoutRatio=Number((data.task||{}).holdout_ratio||0);
     target={threshold:Number(data.task.threshold),higher:!!data.task.higher_is_better};
     $('target').textContent=(target.higher?'≥ ':'≤ ')+target.threshold;
     updateMetricLabels();
@@ -343,7 +357,8 @@ function watchLive(id,taskId){
   followLatest=true;
   const token=++generation;
   events=[];lastSeq=0;openSeqs.clear();
-  $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
+  runHoldout=null;
+  $('score').textContent='—';$('round').textContent='—';
   $('report').hidden=true;$('model').hidden=true;
   $('runstatus').textContent='实验运行中 · '+id;
   $('timeline').replaceChildren(el('p','muted','正在连接实时事件流…'));
@@ -392,6 +407,7 @@ async function pollLive(id,token){
     if(token!==generation)return;
     if(list){
       events=list;lastSeq=list.length?list[list.length-1].seq:0;
+      if(summary&&summary.holdout)runHoldout=summary.holdout.value;
       renderAll();
       if(list.some(e=>e.node==='done')){closeStream();finishRun();return}
     }
@@ -413,20 +429,29 @@ function watchHistory(id){
   if(busy){message('请等待当前实验结束后再查看历史。');return}
   closeStream();
   active=id;generation++;events=[];openSeqs.clear();
+  runHoldout=null;
   followLatest=false;
-  $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
+  $('score').textContent='—';$('round').textContent='—';
   $('report').hidden=true;$('model').hidden=true;
   $('runstatus').textContent=id;
   $('timeline').replaceChildren(el('p','muted','正在加载实验轨迹…'));
-  api('/api/runs/'+encodeURIComponent(id)+'/trace').then(list=>{
+  // 轨迹与运行汇总并行取：老轨迹的 execute 事件里可能没有 holdout 字段，
+  // 用汇总里的 holdout 兜底，避免历史实验的“留出集复验”显示为空。
+  Promise.all([
+    api('/api/runs/'+encodeURIComponent(id)+'/trace'),
+    api('/api/runs/'+encodeURIComponent(id)).catch(()=>null),
+  ]).then(([list,summary])=>{
     if(active!==id)return;
-    events=list;renderAll();
+    events=list;
+    if(summary&&summary.holdout&&summary.holdout.value!=null)runHoldout=summary.holdout.value;
+    renderAll();
   }).catch(()=>message('轨迹读取失败，请稍后重试。',true));
 }
 
 function resetView(){
   closeStream();generation++;active=null;events=[];openSeqs.clear();busy=false;followLatest=true;
-  $('score').textContent='—';$('round').textContent='—';$('holdout').textContent='—';
+  runHoldout=null;
+  $('score').textContent='—';$('round').textContent='—';
   $('report').hidden=true;$('model').hidden=true;$('runstatus').textContent='';
   const end=$('runend');if(end){end.hidden=true;end.replaceChildren();end.className='runend'}
   $('timeline').innerHTML='<div class="empty"><div class="rail">○<br>│<br>○<br>│<br>○</div><h3>选择任务，开始一次实验</h3><p>实验轨迹会通过 SSE 实时推送到这里</p></div>';
@@ -527,8 +552,10 @@ $('task').onchange=()=>{
   $('tasknote').textContent=t?.notes||'';
   target={threshold:t?Number(t.threshold):null,higher:t?!!t.higher_is_better:true};
   metricName=t?.metric||'';
+  taskHoldoutRatio=t?Number(t.holdout_ratio||0):0;
   $('target').textContent=t?(target.higher?'≥ ':'≤ ')+target.threshold:'—';
   updateMetricLabels();
+  renderMetrics();
   schedulePreview();
 };
 $('goal').addEventListener('input',schedulePreview);
@@ -585,8 +612,10 @@ if(SpeechRecognition){
     $('tasknote').textContent=current?.notes||'';
     target={threshold:current?Number(current.threshold):null,higher:current?!!current.higher_is_better:true};
     metricName=current?.metric||'';
+    taskHoldoutRatio=current?Number(current.holdout_ratio||0):0;
     $('target').textContent=current?(target.higher?'≥ ':'≤ ')+target.threshold:'—';
     updateMetricLabels();
+    renderMetrics();
     schedulePreview();
     await history();
     loadStats();

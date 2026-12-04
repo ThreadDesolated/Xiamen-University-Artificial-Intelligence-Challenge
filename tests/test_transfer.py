@@ -147,6 +147,51 @@ class RecipeTransferLookupTest(unittest.TestCase):
         self.assertEqual(count, 1, "迁移不能丢历史配方")
 
 
+class RecipeMetricDirectionTest(unittest.TestCase):
+    """配方选优必须跟随指标方向：mae 越小越好，accuracy 越大越好。"""
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="autolab_recipe_dir_"))
+        self.db_path = self.tmp / "autolab.sqlite3"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_regression_keeps_smaller_mae(self) -> None:
+        db.save_recipe("regression", "h_mae", PLAN, "mae", 0.52, db_path=self.db_path, task_id="t3")
+        db.save_recipe("regression", "h_mae", PLAN, "mae", 0.31, db_path=self.db_path, task_id="t3")
+        saved = db.find_recipe("regression", "h_mae", db_path=self.db_path)
+        self.assertAlmostEqual(float(saved["metric_value"]), 0.31)
+        # 再来一个更差的配方，不能把更好的覆盖掉
+        db.save_recipe("regression", "h_mae", PLAN, "mae", 0.44, db_path=self.db_path, task_id="t3")
+        saved = db.find_recipe("regression", "h_mae", db_path=self.db_path)
+        self.assertAlmostEqual(float(saved["metric_value"]), 0.31)
+
+    def test_classification_keeps_larger_accuracy(self) -> None:
+        db.save_recipe("binary_classification", "h_acc", PLAN, "accuracy", 0.88, db_path=self.db_path)
+        db.save_recipe("binary_classification", "h_acc", PLAN, "accuracy", 0.91, db_path=self.db_path)
+        saved = db.find_recipe("binary_classification", "h_acc", db_path=self.db_path)
+        self.assertAlmostEqual(float(saved["metric_value"]), 0.91)
+        db.save_recipe("binary_classification", "h_acc", PLAN, "accuracy", 0.89, db_path=self.db_path)
+        saved = db.find_recipe("binary_classification", "h_acc", db_path=self.db_path)
+        self.assertAlmostEqual(float(saved["metric_value"]), 0.91)
+
+    def test_legacy_duplicate_rows_still_pick_best(self) -> None:
+        """旧库可能留下同指纹多行（老版本用 DESC 排序），检索时要按方向重新挑。"""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.executescript(
+            "CREATE TABLE recipes (recipe_id TEXT PRIMARY KEY, task_type TEXT NOT NULL,"
+            " profile_hash TEXT NOT NULL, plan_json TEXT NOT NULL, metric_name TEXT NOT NULL,"
+            " metric_value REAL NOT NULL, created_at REAL NOT NULL, notes TEXT DEFAULT '');"
+            "INSERT INTO recipes VALUES ('r_worst','regression','h','{}','mae',0.61,1,'');"
+            "INSERT INTO recipes VALUES ('r_best','regression','h','{}','mae',0.33,2,'');"
+        )
+        conn.commit()
+        conn.close()
+        saved = db.find_recipe("regression", "h", db_path=self.db_path)
+        self.assertEqual(saved["recipe_id"], "r_best")
+
+
 class TransferEndToEndTest(unittest.TestCase):
     """t1_demo 沉淀配方后，t1_shift（指纹不同、画像相近）首轮迁移达标。"""
 

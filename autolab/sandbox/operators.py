@@ -210,10 +210,6 @@ class LogisticGD:
 
 class LinearGD:
     """numpy 实现的线性回归（梯度下降 + L2）。
-
-    训练前在模型内部做一次标准化：回归任务常见"温度/湿度/滞后值"量纲差几十倍，
-    若只依赖方案里的 scale_standard，漏加时梯度会直接发散成 NaN/Inf，
-    表现为"实验看起来没有执行"。内部标准化不改变线性模型的表达能力。
     """
 
     def __init__(self, params: dict | None = None):

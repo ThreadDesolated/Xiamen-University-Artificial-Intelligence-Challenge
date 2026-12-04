@@ -1,8 +1,5 @@
 """SQLite 持久层：runs（运行记录）、recipes（配方库）、attributions（归因库）。
 
-选 SQLite 的理由：零部署、单文件、可随仓库/离线包分发，现场演示不会因为
-"数据库服务没起"翻车。三条表的定位分别对应 Agent 闭环里的：
-"跑过什么"、"什么方案有效"、"为什么失败"。
 """
 from __future__ import annotations
 
@@ -67,7 +64,7 @@ def connect(db_path=None) -> sqlite3.Connection:
 def open_conn(db_path=None):
     """用完必关的连接上下文。
 
-    ⚠️ 不能用 `with sqlite3.connect(...) as conn`：Connection 的上下文管理器**只管
+    ️ 不能用 `with sqlite3.connect(...) as conn`：Connection 的上下文管理器**只管
     事务提交/回滚，不会关闭连接**，脚本/服务反复调用会漏文件句柄，最后报
     `ResourceWarning: unclosed database` 或 `database is locked`。
     """
@@ -82,7 +79,6 @@ def open_conn(db_path=None):
 def _migrate(conn: sqlite3.Connection) -> None:
     """旧库平滑升级：recipes 后来加了 task_id / profile_json（跨任务迁移用）。
 
-    SQLite 没有 `ADD COLUMN IF NOT EXISTS`，只能查 PRAGMA 后逐列补。
     """
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(recipes)")}
     for name, ddl in (
@@ -163,6 +159,15 @@ def delete_runs(run_ids: list[str], db_path=None) -> dict:
     return {"runs": int(runs), "attributions": int(attributions)}
 
 
+def _prefers_lower(metric_name: str) -> bool:
+    """该指标是否越小越好（mae/rmse）；配方库选优、排序都按这个方向来。"""
+    return (metric_name or "").lower() in config.LOWER_IS_BETTER_METRICS
+
+
+def _is_better(value: float, metric_name: str, other: float) -> bool:
+    return float(value) < float(other) if _prefers_lower(metric_name) else float(value) > float(other)
+
+
 def save_recipe(
     task_type: str,
     profile_hash: str,
@@ -175,8 +180,9 @@ def save_recipe(
     task_id: str = "",
     profile: dict | None = None,
 ) -> str:
-    """把一个达标方案写进配方库（同画像同任务只保留指标最高的一条）。
+    """把一个达标方案写进配方库（同画像同任务只保留指标更好的一条）。
 
+    优劣按指标方向判断：accuracy/f1_macro/r2 越大越好，mae/rmse 越小越好。
     `task_id` / `profile` 用于跨任务迁移：旧记录没有这两列时也能照常工作，
     命中旧记录且本次带了新信息时只补空列，不覆盖原有指标。
     """
@@ -190,7 +196,7 @@ def save_recipe(
             " WHERE task_type=? AND profile_hash=?",
             (task_type, profile_hash),
         ).fetchone()
-        if old is not None and float(old["metric_value"]) >= float(metric_value):
+        if old is not None and not _is_better(metric_value, metric_name, old["metric_value"]):
             # 已有更好的配方：只补齐迁移所需的画像/任务信息，不改指标
             if (profile and not old["profile_json"]) or (task_id and not old["task_id"]):
                 conn.execute(
@@ -225,26 +231,35 @@ def save_recipe(
 
 
 def find_recipe(task_type: str, profile_hash: str, db_path=None) -> dict | None:
-    """按 (任务类型, 画像指纹) 检索历史成功配方。"""
+    """按 (任务类型, 画像指纹) 检索历史成功配方，同一画像命中多行时取指标更好的那条。
+
+    不能用 SQL 的 `ORDER BY metric_value DESC` 一把梭：mae/rmse 越小越好，
+    升序降序反了会把误差最大的配方当成"最优"复现出来。方向由 metric_name 决定，
+    逐行比较放在 Python 里做，顺带兼容一个指纹下混有不同指标的旧数据。
+    """
     path = pathlib.Path(db_path or config.DB_PATH)
     if not path.exists():
         return None
     init_db(db_path)  # 旧库可能还没有 task_id 列，先补列再查
     with open_conn(db_path) as conn:
-        row = conn.execute(
+        rows = conn.execute(
             "SELECT recipe_id, plan_json, metric_name, metric_value, created_at, task_id"
-            " FROM recipes WHERE task_type=? AND profile_hash=? ORDER BY metric_value DESC LIMIT 1",
+            " FROM recipes WHERE task_type=? AND profile_hash=? ORDER BY created_at DESC",
             (task_type, profile_hash),
-        ).fetchone()
-    if row is None:
+        ).fetchall()
+    best = None
+    for row in rows:
+        if best is None or _is_better(row["metric_value"], row["metric_name"], best["metric_value"]):
+            best = row
+    if best is None:
         return None
     return {
-        "recipe_id": row["recipe_id"],
-        "plan": json.loads(row["plan_json"]),
-        "metric_name": row["metric_name"],
-        "metric_value": row["metric_value"],
-        "created_at": row["created_at"],
-        "task_id": row["task_id"] or "",
+        "recipe_id": best["recipe_id"],
+        "plan": json.loads(best["plan_json"]),
+        "metric_name": best["metric_name"],
+        "metric_value": best["metric_value"],
+        "created_at": best["created_at"],
+        "task_id": best["task_id"] or "",
     }
 
 
@@ -262,10 +277,15 @@ def list_recipes(task_type: str | None = None, limit: int = 200, db_path=None) -
     if task_type:
         sql += " WHERE task_type=?"
         params.append(task_type)
-    sql += " ORDER BY metric_value DESC LIMIT ?"
-    params.append(int(limit))
+    sql += " ORDER BY created_at DESC"
     with open_conn(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
+    # 按"指标更好"排在前面（mae/rmse 越小越好），供迁移在相似度打平时优先取更优配方
+    rows = sorted(
+        rows,
+        key=lambda row: (-1.0 if _prefers_lower(row["metric_name"]) else 1.0) * float(row["metric_value"]),
+        reverse=True,
+    )[: int(limit)]
     recipes: list[dict] = []
     for row in rows:
         try:
