@@ -30,3 +30,6 @@ reports/*
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 临时调试脚本与导出文件
+.tmp*
