@@ -29,7 +29,8 @@ class _JsonMixin:
     """dataclass <-> dict/JSON 互转。"""
 
     def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
+        # 混入类自身不是 dataclass，但所有使用者都是，运行时 asdict 可用
+        return dataclasses.asdict(self)  # type: ignore[arg-type]
 
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
